@@ -590,11 +590,86 @@ void testLifecycleAndLimits()
     limited.stop();
 }
 
+void testAmendment()
+{
+    Router router{RouterConfig{.port = 0, .marketDataInterval = std::chrono::milliseconds{20}}};
+    router.start();
+    Client client{router.port()};
+    auto req = Json{{"type", "AMEND_ORDER"}, {"stockId", 1001}, {"orderId", 1},
+        {"userId", 20}, {"price", 10100}, {"quantity", 5}};
+    expect(client.request(order(1, "SELL", 10))["accepted"] == true, "seed amendment");
+    expect(client.request(order(2, "BUY", 3))["filledQuantity"] == 3, "partial fill before amendment");
+    auto result = client.request(req);
+    expect(result["event"] == "AMEND_RESULT" && result["success"] == true
+        && result["canceledQuantity"] == 2 && result["order"]["remainingQuantity"] == 5
+        && result["order"]["filledQuantity"] == 3 && result["newOrder"].is_null(), "reduce via websocket");
+    req["quantity"] = 8;
+    result = client.request(req);
+    expect(result["failureReason"] == "INVALID_NEW_ORDER_ID" && result["order"].is_null(), "new id required");
+    req["newOrderId"] = 3;
+    result = client.request(req);
+    expect(result["success"] == true && result["order"]["remainingQuantity"] == 5
+        && result["newOrder"]["orderId"] == 3 && result["newOrder"]["remainingQuantity"] == 3,
+        "increase gets separate order result");
+    req["newOrderId"] = 3;
+    req["price"] = 10200;
+    result = client.request(req);
+    expect(result["success"] == false && result["failureReason"] == "DUPLICATE_ORDER_ID", "duplicate reprice fails");
+    expect(client.request(order(4, "BUY", 2, 10000))["remainingQuantity"] == 2, "seed crossed reprice");
+    req["newOrderId"] = 5;
+    req["price"] = 10000;
+    req["quantity"] = 4;
+    result = client.request(req);
+    expect(result["success"] == true && result["canceledQuantity"] == 5
+        && result["order"]["engineStatus"] == "CANCELED" && result["order"]["remainingQuantity"] == 0
+        && result["newOrder"]["filledQuantity"] == 2 && result["newOrder"]["remainingQuantity"] == 2
+        && result["trades"][0]["sellOrderId"] == 5
+        && result["trades"][0]["executedAt"].is_number_integer(), "reprice returns execution and both snapshots");
+    Client subscriber{router.port()};
+    expect(subscriber.request({{"type", "SUBSCRIBE_ORDER_BOOK"}, {"stockId", 1001}})["event"]
+        == "ORDER_BOOK_SUBSCRIBED", "subscribe after amendment");
+    const auto snapshot = subscriber.receive();
+    expect(snapshot["asks"] == Json::array({{{"price", 10000}, {"quantity", 2}},
+        {{"price", 10100}, {"quantity", 3}}}), "amend refreshes published aggregate");
+    for (const auto* field : {"stockId", "orderId", "userId", "price", "quantity", "newOrderId"}) {
+        for (const auto& invalid : {Json(nullptr), Json(true), Json(1.5), Json("1"),
+                Json(std::numeric_limits<std::uint64_t>::max())}) {
+            auto bad = req;
+            bad[field] = invalid;
+            expect(client.request(bad)["code"] == "INVALID_REQUEST", "reject non-int64 amendment fields");
+        }
+    }
+    for (const auto* field : {"stockId", "orderId", "userId", "price", "quantity"}) {
+        auto bad = req;
+        bad.erase(field);
+        expect(client.request(bad)["code"] == "INVALID_REQUEST", "reject missing amendment fields");
+    }
+    auto bad = req;
+    bad["extra"] = 1;
+    expect(client.request(bad)["code"] == "INVALID_REQUEST", "reject extra amendment fields");
+    bad = req;
+    bad["stockId"] = 999;
+    expect(client.request(bad)["code"] == "UNKNOWN_STOCK", "validate amendment stock");
+    req["orderId"] = 5;
+    req["userId"] = 99;
+    req.erase("newOrderId");
+    req["quantity"] = 1;
+    expect(client.request(req)["failureReason"] == "NOT_OWNER", "amend validates ownership");
+    req["userId"] = 20;
+    req["quantity"] = 0;
+    result = client.request(req);
+    expect(result["success"] == true && result["canceledQuantity"] == 2
+        && result["order"]["engineStatus"] == "CANCELED", "zero amendment cancels new order");
+    expect(client.request(cancellation(3, 20))["canceledQuantity"] == 3, "increase remains independently cancelable");
+    router.stop();
+}
+
 } // namespace
 
 int main()
 {
     try {
+        testAmendment();
         testMatchingAndValidation();
         testCurrentPrice();
         testCancellation();

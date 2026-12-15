@@ -18,7 +18,7 @@ cmake --build --preset dev
 - 라이브러리: Boost.Beast/Asio, nlohmann/json
 - 요청 한도: WebSocket 메시지 하나당 16 KiB
 - 연결 한도: 미완료 핸드셰이크를 포함해 128개
-- 메시지 유형: UTF-8 JSON text, 메시지 하나에 주문·취소·조회·호가 구독·구독 해제 요청 중 하나
+- 메시지 유형: UTF-8 JSON text, 메시지 하나에 주문·취소·정정·조회·호가 구독·구독 해제 요청 중 하나
 
 `matching_engine_server [address [port [stockId]]]`로 기본값을 바꿀 수 있습니다.
 다른 호스트의 백엔드에서 접속하려면 적절한 인터페이스 주소나 `0.0.0.0`으로
@@ -43,7 +43,7 @@ flowchart LR
 **작업 스레드 2개 + 대기 중인 main 스레드 1개**로 구성됩니다.
 
 I/O 스레드는 accept, WebSocket handshake, read/write, JSON 파싱·검증과 종목 선택을
-담당합니다. 엔진 스레드만 `Engine::submit()`, `Engine::cancel()`, `Engine::lastTradePrice()`를 호출합니다. 코어 엔진의 동기 API와
+담당합니다. 엔진 스레드만 `Engine::submit()`, `Engine::cancel()`, `Engine::amend()`, `Engine::lastTradePrice()`를 호출합니다. 코어 엔진의 동기 API와
 자료구조는 그대로이며, 엔진을 여러 스레드에서 공유하지 않습니다.
 
 한 연결에서는 `수신 → 엔진 처리 → 응답 전송 완료 → 다음 수신`을 반복합니다.
@@ -224,7 +224,7 @@ HTTP upgrade 이전에 TCP 연결을 닫습니다. 일반 close/ping/pong/fragme
 
 ## 범위와 검증
 
-현재는 단일 종목 BUY/SELL 접수, 주문 취소, 현재가 조회와 호가 구독·해제를 지원합니다. TLS, 인증, 잔고·보유수량 검증,
+현재는 단일 종목 BUY/SELL 접수, 주문 취소·정정, 현재가 조회와 호가 구독·해제를 지원합니다. TLS, 인증, 잔고·보유수량 검증,
 DB 저장·정산, 기타 조회 WebSocket API, 다종목 라우팅과 개별 체결 알림 방송은 구현하지 않았습니다.
 기본 바인딩은 로컬 주소이며 공개 인터넷 서비스로 배포하는 설정이 아닙니다.
 
@@ -236,3 +236,9 @@ DB 저장·정산, 기타 조회 WebSocket API, 다종목 라우팅과 개별 �
 
 구현 참고: [Boost.Beast 비동기 WebSocket 예제](https://github.com/boostorg/beast/blob/boost-1.83.0/example/websocket/server/async/websocket_server_async.cpp),
 [nlohmann/json 값 변환 API](https://json.nlohmann.me/api/basic_json/get/).
+
+## 주문 정정 요청
+
+`AMEND_ORDER`는 `stockId`, `orderId`, `userId`, `price`, `quantity`와 조건부 `newOrderId`를 받는다.
+엔진 Worker에서 `Engine::amend()`를 한 번 호출하고 `AMEND_RESULT`로 두 주문의 잔량·상태와 체결을 반환한다.
+성공 시 호가 발행용 스냅샷도 갱신한다. [정정 API 계약](backend-json-api.md#11-주문-정정)을 참고한다.
