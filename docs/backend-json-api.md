@@ -12,7 +12,7 @@
 - 필드 순서는 자유지만, 각 요청에 명시된 필드는 모두 필요하며 추가 필드는 허용하지 않는다.
 - 현재 `payload`, `requestId`, 인증 토큰 필드는 없다. 임의로 추가하면 거절된다.
 - 같은 연결의 요청은 순서대로 처리·응답한다. 다른 연결 사이에는 엔진 작업 큐에 들어온 순서가 적용된다.
-- 주문·취소·조회 결과는 요청한 연결로 반환한다. 호가 스냅샷은 구독한 연결마다 기본 5초 주기로 푸시한다.
+- 주문·취소·정정·조회 결과는 요청한 연결로 반환한다. 호가 스냅샷은 구독한 연결마다 기본 5초 주기로 푸시한다.
 - 기본 메시지 한도는 16 KiB, 연결 한도는 미완료 핸드셰이크를 포함해 128개다.
 
 ### 숫자 규칙
@@ -37,6 +37,7 @@ JavaScript에서는 큰 ID를 `Number`로 변환하면 정밀도가 손실될 �
 | `BUY` | 신규 지정가 매수: 지정가 이하의 매도 주문과 매칭 | `type`, `stockId`, `orderId`, `userId`, `status`, `price`, `quantity` | `Engine::submit()` |
 | `SELL` | 신규 지정가 매도: 지정가 이상의 매수 주문과 매칭 | `type`, `stockId`, `orderId`, `userId`, `status`, `price`, `quantity` | `Engine::submit()` |
 | `GET_CURRENT_PRICE` | 마지막 실제 체결 가격을 한 번 조회 | `type`, `stockId` | `Engine::lastTradePrice()` |
+| `AMEND_ORDER` | 미체결 잔량·가격 정정 | `type`, `stockId`, `orderId`, `userId`, `price`, `quantity`; 신규 주문 생성 시 `newOrderId` | `Engine::amend()` |
 | `CANCEL_ORDER` | 기존 주문의 미체결 잔량 전체 취소 | `type`, `stockId`, `orderId`, `userId` | `Engine::cancel()` |
 | `SUBSCRIBE_ORDER_BOOK` | 해당 연결에서 호가 스냅샷 구독 | `type`, `stockId` | 라우터에 구독 등록 |
 | `UNSUBSCRIBE_ORDER_BOOK` | 해당 연결의 호가 스냅샷 구독 해제 | `type`, `stockId` | 라우터에서 구독 해제 |
@@ -497,3 +498,104 @@ WebSocket close code `1009`로 연결을 닫고, 연결 한도 초과는 upgrade
 자동 검증은 `ctest --preset dev`로 실행한다. 실제 WebSocket 통합 테스트에서
 매수·매도 취소, 부분 체결 후 취소, 소유자·상태 오류, 입력 검증, 요청 순서,
 취소와 체결의 경합, 현재가 유지와 기존 주문·조회 API를 확인한다.
+
+## 11. 주문 정정
+
+`AMEND_ORDER`는 처리 시점의 **미체결 잔량**을 변경한다. 이미 체결된 수량은 바꾸지 않는다.
+`price`와 `quantity`는 항상 필요하다. 방향과 소유자는 원주문에서 가져온다.
+
+| 요청 | 처리 | `newOrderId` |
+| --- | --- | --- |
+| 같은 가격, 잔량 감소 | 기존 ID와 FIFO 순서를 유지하고 감소분을 누적 취소량에 반영 | 생략 |
+| 같은 가격, 동일 잔량 | 성공하되 변경 없음 | 생략 |
+| 같은 가격, 잔량 0 | 기존 잔량 전량 취소 | 생략 |
+| 같은 가격, 잔량 증가 | 기존 주문 그대로 유지, 증가분만 별도 신규 주문으로 후순위 접수 | 백엔드가 발급한 새 ID 필수 |
+| 가격 변경 | 기존 잔량 전량 취소, 지정한 `quantity`를 새 가격·새 ID로 접수 | 백엔드가 발급한 새 ID 필수 |
+
+가격과 수량을 함께 변경할 수 있다. 가격 변경 시 수량은 1 ~ 2,147,483,647이며,
+같은 가격 정정은 0도 허용한다. 가격은 신규 주문과 같은 범위를 사용한다.
+`newOrderId`는 양수 int64이며, 원주문 ID 또는 체결·취소 이력이 있는 ID를 재사용할 수 없다.
+수량 감소·동일 수량 요청에 `newOrderId`를 보내면 거절된다. `null` 대신 필드를 생략한다.
+
+### 요청 예시: 잔량 7주를 10주로 증가
+
+```json
+{
+  "type": "AMEND_ORDER",
+  "stockId": 1001,
+  "orderId": 2001,
+  "userId": 20,
+  "price": 10100,
+  "quantity": 10,
+  "newOrderId": 2002
+}
+```
+
+기존 주문이 10주 중 3주 체결된 매도 주문이라면 기존 7주는 그대로 두고 3주를 새로 등록한다.
+이후 두 주문은 별도로 정정·취소한다. 원주문을 취소해도 증가분 주문은 취소되지 않는다.
+
+```json
+{
+  "event": "AMEND_RESULT",
+  "stockId": 1001,
+  "orderId": 2001,
+  "success": true,
+  "failureReason": "NONE",
+  "canceledQuantity": 0,
+  "order": {
+    "orderId": 2001,
+    "price": 10100,
+    "originalQuantity": 10,
+    "filledQuantity": 3,
+    "canceledQuantity": 0,
+    "remainingQuantity": 7,
+    "engineStatus": "PARTIALLY_FILLED"
+  },
+  "newOrder": {
+    "orderId": 2002,
+    "price": 10100,
+    "originalQuantity": 3,
+    "filledQuantity": 0,
+    "canceledQuantity": 0,
+    "remainingQuantity": 3,
+    "engineStatus": "OPEN"
+  },
+  "trades": []
+}
+```
+
+- `order`는 정정 처리 후 원주문의 스냅샷이다. 가격 변경 성공 시 `CANCELED`, 잔량 0이다.
+- `newOrder`는 생성된 신규 주문의 처리 후 스냅샷이며, 감소·동일 잔량 정정에서는 `null`이다.
+- 각 스냅샷의 체결량·취소량은 해당 주문의 **누적값**이다. 원수량 = 체결량 + 취소량 + 잔량을 유지한다.
+- 바깥 `canceledQuantity`는 **이번 정정에서** 원주문으로부터 취소한 수량이다.
+- 가격 변경 주문은 즉시 매칭될 수 있다. `trades` 형식은 신규 주문 응답과 동일하며 새 주문 ID와 `executedAt`을 포함한다.
+- 백엔드는 두 스냅샷의 잔량·상태를 반영하고, `trades`로 상대 주문과 자산도 갱신한다. 스냅샷과 체결 수량을 중복 차감하지 않는다.
+- 주문별 잔량을 주기적으로 방송하지는 않는다. 호가 스냅샷은 가격별 잔량 합계이며, 정정 성공 시 다음 발행에 반영된다.
+
+### 실패와 처리 순서
+
+| `failureReason` | 의미 |
+| --- | --- |
+| `NONE` | 성공 |
+| `INVALID_ORDER_ID`, `INVALID_USER_ID` | 원주문 ID 또는 사용자 ID가 0 이하 |
+| `ORDER_NOT_FOUND`, `NOT_OWNER` | 원주문이 없거나 요청자가 소유자가 아님 |
+| `ALREADY_FILLED`, `ALREADY_CANCELED` | 원주문이 이미 종료됨 |
+| `INVALID_PRICE`, `INVALID_QUANTITY` | 가격·목표 잔량 범위 오류 |
+| `INVALID_NEW_ORDER_ID` | 새 ID 누락·0 이하 또는 새 주문이 필요 없는 요청에 ID 전달 |
+| `DUPLICATE_ORDER_ID` | 새 ID가 원주문 또는 기존 접수 이력과 중복 |
+| `ENGINE_CAPACITY_EXCEEDED` | 신규 주문 접수 시 체결 ID·호가 합계 용량 부족 |
+
+실패 시 `success=false`, `canceledQuantity=0`, `order=null`, `newOrder=null`, `trades=[]`다.
+실패의 `null`은 주문이 사라졌거나 잔량이 0이라는 뜻이 아니다. 거절된 정정은 기존 주문을 변경하지 않는다.
+필드 누락·추가, 정수가 아닌 값, int64 초과 값은 `ERROR/INVALID_REQUEST`,
+다른 종목은 `ERROR/UNKNOWN_STOCK`이다.
+
+정정 전체는 기존 주문·취소와 같은 엔진 Worker에서 하나의 작업으로 처리하므로,
+가격 변경의 취소와 신규 접수 사이에 다른 요청이 끼어들지 않는다. 구현에서는 같은 방향의
+신규 주문 접수를 먼저 성공시킨 후 기존 잔량을 제거하여, 신규 주문 거절로 기존 주문만 취소되는 일을 막는다.
+두 주문은 방향이 같아 서로 체결되지 않으며 외부에는 최종 결과만 노출된다.
+
+요청 도착 전 체결이 발생했다면 최신 잔량과 요청한 목표 잔량을 비교한다. 따라서 백엔드가
+수량 감소로 보냈더라도 실제로는 증가가 될 수 있으며, 새 ID가 없으면 `INVALID_NEW_ORDER_ID`로 거절된다.
+이미 전량 체결됐다면 `ALREADY_FILLED`다. 요청 재전송의 멱등성·DB 트랜잭션·영속성은 제공하지 않는다.
+메모리 할당 등 예외의 `INTERNAL_ERROR`나 응답 유실은 결과 불명확 상태이며 무조건 재시도하면 안 된다.

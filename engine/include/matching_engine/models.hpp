@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <string_view>
 #include <vector>
 
@@ -48,6 +49,20 @@ enum class CancellationFailureReason {
     AlreadyCanceled,
 };
 
+enum class AmendmentFailureReason {
+    None, InvalidOrderId, InvalidUserId, OrderNotFound, NotOwner,
+    AlreadyFilled, AlreadyCanceled, InvalidPrice, InvalidQuantity,
+    InvalidNewOrderId, DuplicateOrderId, EngineCapacityExceeded,
+};
+
+struct AmendmentRequest {
+    OrderId orderId;
+    UserId userId;
+    Price price;
+    Quantity quantity; // Desired unfilled quantity, not original total quantity.
+    std::optional<OrderId> newOrderId{};
+};
+
 struct OrderRequest {
     OrderId orderId;
     UserId userId;
@@ -92,6 +107,15 @@ struct OrderSnapshot {
     OrderStatus status;
 };
 
+struct AmendmentResult {
+    bool success{false};
+    AmendmentFailureReason failureReason{AmendmentFailureReason::None};
+    Quantity canceledQuantity{0};
+    std::optional<OrderSnapshot> order{};
+    std::optional<OrderSnapshot> newOrder{};
+    std::vector<Trade> trades{};
+};
+
 struct PriceLevel {
     Price price;
     Quantity quantity;
@@ -102,6 +126,7 @@ struct OrderBookSnapshot {
     std::vector<PriceLevel> asks;
 };
 
+[[nodiscard]] std::string_view toString(AmendmentFailureReason value) noexcept;
 [[nodiscard]] std::string_view toString(OrderType value) noexcept;
 [[nodiscard]] std::string_view toString(OrderStatus value) noexcept;
 [[nodiscard]] std::string_view toString(SubmissionRejectionReason value) noexcept;

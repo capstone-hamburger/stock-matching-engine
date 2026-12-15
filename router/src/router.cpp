@@ -303,6 +303,12 @@ private:
                         publisher_.refresh();
                     }
                     response = protocol::orderResult(*order, result);
+                } else if (const auto* amend = std::get_if<protocol::AmendOrderRequest>(&request)) {
+                    const auto result = engine_.amend(amend->request);
+                    if (result.success) {
+                        publisher_.refresh();
+                    }
+                    response = protocol::amendmentResult(*amend, result);
                 } else if (const auto* cancel = std::get_if<protocol::CancelOrderRequest>(&request)) {
                     const auto result = engine_.cancel(cancel->orderId, cancel->userId);
                     if (result.success) {
@@ -317,7 +323,7 @@ private:
                 const bool isQuery = std::holds_alternative<protocol::CurrentPriceRequest>(request);
                 response = protocol::error("INTERNAL_ERROR", isQuery
                     ? "Current price query failed"
-                    : "Order or cancellation outcome is unknown; do not retry blindly");
+                    : "Order, cancellation or amendment outcome is unknown; do not retry blindly");
             }
             net::post(ioContext_, [client, response = std::move(response)]() mutable {
                 if (const auto session = client.lock()) {

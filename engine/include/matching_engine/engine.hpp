@@ -21,6 +21,7 @@ public:
 
     [[nodiscard]] StockId stockId() const noexcept;
     [[nodiscard]] SubmissionResult submit(const OrderRequest& request);
+    [[nodiscard]] AmendmentResult amend(const AmendmentRequest& request);
     [[nodiscard]] CancellationResult cancel(OrderId orderId, UserId requestingUserId);
     [[nodiscard]] std::optional<OrderSnapshot> order(OrderId orderId) const;
     [[nodiscard]] OrderBookSnapshot orderBook() const;
