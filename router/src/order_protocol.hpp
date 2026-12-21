@@ -32,8 +32,13 @@ struct CancelOrderRequest {
     UserId userId;
 };
 
+struct AmendOrderRequest {
+    StockId stockId;
+    AmendmentRequest request;
+};
+
 using IncomingRequest = std::variant<IncomingOrder, CurrentPriceRequest, CancelOrderRequest,
-    OrderBookSubscriptionRequest>;
+    OrderBookSubscriptionRequest, AmendOrderRequest>;
 
 class PacketError final : public std::runtime_error {
 public:
@@ -45,6 +50,8 @@ public:
 [[nodiscard]] std::string orderBookSubscriptionResult(StockId stockId, bool subscribed);
 [[nodiscard]] std::string orderBookSnapshot(StockId stockId, const OrderBookSnapshot& snapshot);
 [[nodiscard]] std::string currentPriceResult(StockId stockId, std::optional<Price> price);
+[[nodiscard]] std::string amendmentResult(
+    const AmendOrderRequest& request, const AmendmentResult& result);
 [[nodiscard]] std::string cancellationResult(
     const CancelOrderRequest& request, const CancellationResult& result);
 [[nodiscard]] std::string error(std::string_view code, std::string_view message);

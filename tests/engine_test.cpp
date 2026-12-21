@@ -331,11 +331,105 @@ void testPriceLevelQuantityLifecycle(TestContext& test)
     }
 }
 
+void testAmendment(TestContext& test)
+{
+    using matching_engine::AmendmentFailureReason;
+    using matching_engine::AmendmentRequest;
+    for (auto side : {OrderType::Buy, OrderType::Sell}) {
+        const auto opposite = side == OrderType::Buy ? OrderType::Sell : OrderType::Buy;
+        Engine engine{101};
+        test.expect(engine.submit(request(1, 10, side, 100, 10)).accepted, "seed original");
+        test.expect(engine.submit(request(2, 20, opposite, 100, 3)).accepted, "partial fill");
+        test.expect(engine.submit(request(3, 30, side, 100, 4)).accepted, "seed later order");
+        const auto reduced = engine.amend({1, 10, 100, 5});
+        test.expect(reduced.success && reduced.canceledQuantity == 2 && !reduced.newOrder
+            && reduced.order->remainingQuantity == 5 && reduced.order->filledQuantity == 3
+            && reduced.order->originalQuantity == 10 && reduced.order->canceledQuantity == 2,
+            "reduction must target unfilled remainder and retain fill history");
+        const auto increased = engine.amend({1, 10, 100, 8, 4});
+        test.expect(increased.success && increased.order->remainingQuantity == 5
+            && increased.newOrder->orderId == 4 && increased.newOrder->remainingQuantity == 3
+            && increased.canceledQuantity == 0, "only increase delta becomes a new order");
+        auto book = engine.orderBook();
+        const auto& levels = side == OrderType::Buy ? book.bids : book.asks;
+        test.expect(levels.size() == 1 && levels[0].quantity == 12, "amended aggregate quantity");
+        const auto trades = engine.submit(request(5, 50, opposite, 100, 10)).trades;
+        test.expect(trades.size() == 3, "fill original, intervening order, then increase");
+        if (trades.size() == 3) {
+            const auto id = [side](const auto& t) { return side == OrderType::Buy ? t.buyOrderId : t.sellOrderId; };
+            test.expect(id(trades[0]) == 1 && trades[0].quantity == 5
+                && id(trades[1]) == 3 && trades[1].quantity == 4
+                && id(trades[2]) == 4 && trades[2].quantity == 1,
+                "decrease preserves FIFO and increase receives new FIFO priority");
+        }
+        const auto zero = engine.amend({4, 10, 100, 0});
+        test.expect(zero.success && zero.canceledQuantity == 2
+            && zero.order->status == OrderStatus::Canceled, "zero remainder cancels remaining shares");
+        test.expect(engine.orderBook().bids.empty() && engine.orderBook().asks.empty(), "no ghost levels");
+
+        Engine replacement{101};
+        test.expect(replacement.submit(request(1, 10, side, 100, 7)).accepted, "seed reprice");
+        const auto newPrice = side == OrderType::Buy ? 110 : 90;
+        test.expect(replacement.submit(request(2, 20, opposite, newPrice, 3)).accepted, "seed matching liquidity");
+        const auto moved = replacement.amend({1, 10, newPrice, 6, 3});
+        test.expect(moved.success && moved.canceledQuantity == 7
+            && moved.order->remainingQuantity == 0 && moved.order->status == OrderStatus::Canceled
+            && moved.newOrder->filledQuantity == 3 && moved.newOrder->remainingQuantity == 3
+            && moved.trades.size() == 1 && moved.trades[0].executedAt > 0,
+            "reprice cancels old remainder and immediately matches new requested quantity");
+        test.expect(replacement.lastTradePrice() == newPrice, "reprice updates last trade price");
+        test.expect(replacement.cancel(3, 10).canceledQuantity == 3, "new order independently cancelable");
+
+        Engine priority{101};
+        test.expect(priority.submit(request(1, 10, side, 100, 2)).accepted, "seed old price");
+        test.expect(priority.submit(request(2, 20, side, newPrice, 2)).accepted, "seed destination price");
+        test.expect(priority.amend({1, 10, newPrice, 2, 3}).success, "reprice to occupied level");
+        const auto fill = priority.submit(request(4, 40, opposite, newPrice, 3));
+        test.expect(fill.trades.size() == 2 && priority.order(2)->remainingQuantity == 0
+            && priority.order(3)->remainingQuantity == 1, "repriced order joins destination queue tail");
+    }
+
+    Engine engine{101};
+    test.expect(engine.submit(request(1, 10, OrderType::Buy, 100, 7)).accepted, "seed validation");
+    const auto check = [&](AmendmentRequest req, AmendmentFailureReason reason) {
+        const auto result = engine.amend(req);
+        test.expect(!result.success && result.failureReason == reason && result.trades.empty()
+            && !result.order && !result.newOrder && result.canceledQuantity == 0, "amend failure contract");
+        test.expect(engine.order(1)->remainingQuantity == 7 && engine.order(1)->canceledQuantity == 0
+            && engine.orderBook().bids[0].quantity == 7 && !engine.lastTradePrice(),
+            "failed amendment must leave old order and book unchanged");
+    };
+    check({0, 10, 100, 5}, AmendmentFailureReason::InvalidOrderId);
+    check({1, 0, 100, 5}, AmendmentFailureReason::InvalidUserId);
+    check({99, 10, 100, 5}, AmendmentFailureReason::OrderNotFound);
+    check({1, 99, 100, 5}, AmendmentFailureReason::NotOwner);
+    check({1, 10, 0, 5, 2}, AmendmentFailureReason::InvalidPrice);
+    check({1, 10, matching_engine::maxPrice + 1, 5, 2}, AmendmentFailureReason::InvalidPrice);
+    check({1, 10, 100, -1}, AmendmentFailureReason::InvalidQuantity);
+    check({1, 10, 100, matching_engine::maxOrderQuantity + 1, 2}, AmendmentFailureReason::InvalidQuantity);
+    check({1, 10, 110, 0, 2}, AmendmentFailureReason::InvalidQuantity);
+    check({1, 10, 100, 8}, AmendmentFailureReason::InvalidNewOrderId);
+    check({1, 10, 110, 7}, AmendmentFailureReason::InvalidNewOrderId);
+    check({1, 10, 110, 7, 0}, AmendmentFailureReason::InvalidNewOrderId);
+    check({1, 10, 110, 7, 1}, AmendmentFailureReason::DuplicateOrderId);
+    check({1, 10, 100, 5, 2}, AmendmentFailureReason::InvalidNewOrderId);
+    test.expect(engine.amend({1, 10, 100, 7}).success, "same quantity is a successful no-op");
+    test.expect(engine.submit(request(2, 20, OrderType::Buy, 90, 1)).accepted, "seed used id");
+    test.expect(engine.cancel(2, 20).success, "cancel used id");
+    check({1, 10, 110, 7, 2}, AmendmentFailureReason::DuplicateOrderId);
+    test.expect(engine.amend({2, 20, 90, 2, 3}).failureReason == AmendmentFailureReason::AlreadyCanceled,
+        "cannot amend canceled order");
+    test.expect(engine.submit(request(3, 30, OrderType::Sell, 100, 7)).accepted, "fill original");
+    test.expect(engine.amend({1, 10, 100, 2, 4}).failureReason == AmendmentFailureReason::AlreadyFilled,
+        "cannot amend filled order");
+}
+
 } // namespace
 
 int main()
 {
     TestContext test;
+    testAmendment(test);
     testValidationAndIdPolicy(test);
     testBuyPriceTimePriorityAndContinuousMatching(test);
     testSellMatchesHighestBidAtRestingPrices(test);

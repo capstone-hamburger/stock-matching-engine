@@ -137,6 +137,61 @@ public:
         };
     }
 
+    [[nodiscard]] AmendmentResult amend(const AmendmentRequest& request)
+    {
+        using Reason = AmendmentFailureReason;
+        if (request.orderId <= 0) return {.failureReason = Reason::InvalidOrderId};
+        if (request.userId <= 0) return {.failureReason = Reason::InvalidUserId};
+        const auto it = orders_.find(request.orderId);
+        if (it == orders_.end()) return {.failureReason = Reason::OrderNotFound};
+        auto& original = it->second;
+        if (original.userId != request.userId) return {.failureReason = Reason::NotOwner};
+        if (original.status == OrderStatus::Filled) return {.failureReason = Reason::AlreadyFilled};
+        if (original.status == OrderStatus::Canceled) return {.failureReason = Reason::AlreadyCanceled};
+        if (request.price <= 0 || request.price > maxPrice)
+            return {.failureReason = Reason::InvalidPrice};
+        const bool priceChanged = request.price != original.price;
+        if (request.quantity < 0 || request.quantity > maxOrderQuantity
+            || (priceChanged && request.quantity == 0))
+            return {.failureReason = Reason::InvalidQuantity};
+
+        if (!priceChanged && request.quantity <= original.remainingQuantity) {
+            // A reduction (including zero) retains the existing FIFO position and ID.
+            if (request.newOrderId) return {.failureReason = Reason::InvalidNewOrderId};
+            const auto reduction = original.remainingQuantity - request.quantity;
+            if (request.quantity == 0) {
+                static_cast<void>(cancel(request.orderId, request.userId));
+            } else {
+                auto& level = original.type == OrderType::Buy
+                    ? bids_.at(original.price) : asks_.at(original.price);
+                level.PriceQuantity -= reduction;
+                original.remainingQuantity = request.quantity;
+                original.canceledQuantity += reduction;
+            }
+            return {.success = true, .canceledQuantity = reduction, .order = snapshot(original)};
+        }
+
+        if (!request.newOrderId || *request.newOrderId <= 0)
+            return {.failureReason = Reason::InvalidNewOrderId};
+        if (orders_.contains(*request.newOrderId))
+            return {.failureReason = Reason::DuplicateOrderId};
+        const OrderRequest replacement{*request.newOrderId, request.userId, original.type,
+            request.price, priceChanged ? request.quantity : request.quantity - original.remainingQuantity};
+        // Both orders have the same side, so the old order cannot participate in
+        // this submission. Accept the new order before removing the old one:
+        // validation/capacity rejection then leaves the old order untouched.
+        // The engine worker serializes the whole amendment; no observer sees
+        // the temporary coexistence. References survive unordered_map rehash.
+        auto submitted = submit(replacement);
+        if (!submitted.accepted) {
+            return {.failureReason = Reason::EngineCapacityExceeded};
+        }
+        Quantity canceled = 0;
+        if (priceChanged) canceled = cancel(request.orderId, request.userId).canceledQuantity;
+        return {.success = true, .canceledQuantity = canceled, .order = snapshot(original),
+            .newOrder = order(*request.newOrderId), .trades = std::move(submitted.trades)};
+    }
+
     [[nodiscard]] CancellationResult cancel(OrderId orderId, UserId requestingUserId)
     {
         if (orderId <= 0) {
@@ -448,6 +503,11 @@ StockId Engine::stockId() const noexcept
 SubmissionResult Engine::submit(const OrderRequest& request)
 {
     return impl_->submit(request);
+}
+
+AmendmentResult Engine::amend(const AmendmentRequest& request)
+{
+    return impl_->amend(request);
 }
 
 CancellationResult Engine::cancel(OrderId orderId, UserId requestingUserId)
