@@ -72,6 +72,21 @@ cmake --build --preset dev
 cmake --preset dev -DCMAKE_PREFIX_PATH="$PWD/build/deps/usr"
 ```
 
+## Docker로 실행
+
+도구를 설치하지 않고 실행하거나 서버에 배포할 때 사용합니다.
+
+```bash
+docker build -t matching-engine .
+docker run --rm -p 127.0.0.1:9002:9002 matching-engine                      # stockId=1
+docker run --rm -p 127.0.0.1:9002:9002 matching-engine 0.0.0.0 9002 1001    # 주소, 포트, stockId
+```
+
+- 엔진에는 인증과 TLS가 없습니다. 포트를 외부에 공개하지 말고 백엔드와 같은 Docker 네트워크에서만 접속하게 합니다.
+- `docker stop`은 `SIGTERM`을 보내므로 정상 종료됩니다. 호가창은 메모리에만 있어 재시작하면 비워지고, 백엔드가 다시 연결해 대기 주문을 재접수합니다.
+- 메모리가 작은 서버에서도 빌드되도록 하나씩 컴파일합니다. 여유가 있으면 `--build-arg BUILD_JOBS=4`로 빠르게 빌드합니다.
+- 테스트는 `docker build --target test .`로 같은 환경에서 실행합니다.
+
 ## 테스트
 
 ```bash
