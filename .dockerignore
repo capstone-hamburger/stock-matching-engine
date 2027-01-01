@@ -1,0 +1,10 @@
+.git
+build
+.cache
+.vscode
+.idea
+docs
+README*.md
+Dockerfile
+.dockerignore
+*:Zone.Identifier
