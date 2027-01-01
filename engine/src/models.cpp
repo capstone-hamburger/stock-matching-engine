@@ -2,6 +2,25 @@
 
 namespace matching_engine {
 
+std::string_view toString(AmendmentFailureReason value) noexcept
+{
+    switch (value) {
+    case AmendmentFailureReason::None: return "NONE";
+    case AmendmentFailureReason::InvalidOrderId: return "INVALID_ORDER_ID";
+    case AmendmentFailureReason::InvalidUserId: return "INVALID_USER_ID";
+    case AmendmentFailureReason::OrderNotFound: return "ORDER_NOT_FOUND";
+    case AmendmentFailureReason::NotOwner: return "NOT_OWNER";
+    case AmendmentFailureReason::AlreadyFilled: return "ALREADY_FILLED";
+    case AmendmentFailureReason::AlreadyCanceled: return "ALREADY_CANCELED";
+    case AmendmentFailureReason::InvalidPrice: return "INVALID_PRICE";
+    case AmendmentFailureReason::InvalidQuantity: return "INVALID_QUANTITY";
+    case AmendmentFailureReason::InvalidNewOrderId: return "INVALID_NEW_ORDER_ID";
+    case AmendmentFailureReason::DuplicateOrderId: return "DUPLICATE_ORDER_ID";
+    case AmendmentFailureReason::EngineCapacityExceeded: return "ENGINE_CAPACITY_EXCEEDED";
+    }
+    return "UNKNOWN";
+}
+
 std::string_view toString(OrderType value) noexcept
 {
     switch (value) {

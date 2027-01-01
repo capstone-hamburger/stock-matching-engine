@@ -1,6 +1,7 @@
 #include "matching_engine/engine.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -25,9 +26,6 @@ struct OrderRecord {
     Quantity remainingQuantity;
     OrderStatus status{OrderStatus::Open};
 };
-
-using BidBook = std::map<Price, std::deque<OrderId>, std::greater<Price>>;
-using AskBook = std::map<Price, std::deque<OrderId>, std::less<Price>>;
 
 [[nodiscard]] bool isValidOrderType(OrderType type) noexcept
 {
@@ -64,6 +62,14 @@ using AskBook = std::map<Price, std::deque<OrderId>, std::less<Price>>;
 } // namespace
 
 class Engine::Impl final {
+    struct PriceLevel {
+        std::deque<OrderId> queue;
+        Quantity PriceQuantity{0};
+    };
+
+    using BidBook = std::map<Price, PriceLevel, std::greater<Price>>;
+    using AskBook = std::map<Price, PriceLevel, std::less<Price>>;
+
 public:
     explicit Impl(StockId stockId)
         : stockId_(stockId)
@@ -131,6 +137,61 @@ public:
         };
     }
 
+    [[nodiscard]] AmendmentResult amend(const AmendmentRequest& request)
+    {
+        using Reason = AmendmentFailureReason;
+        if (request.orderId <= 0) return {.failureReason = Reason::InvalidOrderId};
+        if (request.userId <= 0) return {.failureReason = Reason::InvalidUserId};
+        const auto it = orders_.find(request.orderId);
+        if (it == orders_.end()) return {.failureReason = Reason::OrderNotFound};
+        auto& original = it->second;
+        if (original.userId != request.userId) return {.failureReason = Reason::NotOwner};
+        if (original.status == OrderStatus::Filled) return {.failureReason = Reason::AlreadyFilled};
+        if (original.status == OrderStatus::Canceled) return {.failureReason = Reason::AlreadyCanceled};
+        if (request.price <= 0 || request.price > maxPrice)
+            return {.failureReason = Reason::InvalidPrice};
+        const bool priceChanged = request.price != original.price;
+        if (request.quantity < 0 || request.quantity > maxOrderQuantity
+            || (priceChanged && request.quantity == 0))
+            return {.failureReason = Reason::InvalidQuantity};
+
+        if (!priceChanged && request.quantity <= original.remainingQuantity) {
+            // A reduction (including zero) retains the existing FIFO position and ID.
+            if (request.newOrderId) return {.failureReason = Reason::InvalidNewOrderId};
+            const auto reduction = original.remainingQuantity - request.quantity;
+            if (request.quantity == 0) {
+                static_cast<void>(cancel(request.orderId, request.userId));
+            } else {
+                auto& level = original.type == OrderType::Buy
+                    ? bids_.at(original.price) : asks_.at(original.price);
+                level.PriceQuantity -= reduction;
+                original.remainingQuantity = request.quantity;
+                original.canceledQuantity += reduction;
+            }
+            return {.success = true, .canceledQuantity = reduction, .order = snapshot(original)};
+        }
+
+        if (!request.newOrderId || *request.newOrderId <= 0)
+            return {.failureReason = Reason::InvalidNewOrderId};
+        if (orders_.contains(*request.newOrderId))
+            return {.failureReason = Reason::DuplicateOrderId};
+        const OrderRequest replacement{*request.newOrderId, request.userId, original.type,
+            request.price, priceChanged ? request.quantity : request.quantity - original.remainingQuantity};
+        // Both orders have the same side, so the old order cannot participate in
+        // this submission. Accept the new order before removing the old one:
+        // validation/capacity rejection then leaves the old order untouched.
+        // The engine worker serializes the whole amendment; no observer sees
+        // the temporary coexistence. References survive unordered_map rehash.
+        auto submitted = submit(replacement);
+        if (!submitted.accepted) {
+            return {.failureReason = Reason::EngineCapacityExceeded};
+        }
+        Quantity canceled = 0;
+        if (priceChanged) canceled = cancel(request.orderId, request.userId).canceledQuantity;
+        return {.success = true, .canceledQuantity = canceled, .order = snapshot(original),
+            .newOrder = order(*request.newOrderId), .trades = std::move(submitted.trades)};
+    }
+
     [[nodiscard]] CancellationResult cancel(OrderId orderId, UserId requestingUserId)
     {
         if (orderId <= 0) {
@@ -178,19 +239,19 @@ public:
         return snapshot(iterator->second);
     }
 
-    [[nodiscard]] OrderBookSnapshot orderBook() const
+    [[nodiscard]] OrderBookSnapshot orderBook(std::size_t depth) const
     {
-        OrderBookSnapshot result;
-        result.bids.reserve(bids_.size());
-        result.asks.reserve(asks_.size());
-
-        for (const auto& [price, queue] : bids_) {
-            result.bids.push_back({price, levelQuantity(queue)});
-        }
-        for (const auto& [price, queue] : asks_) {
-            result.asks.push_back({price, levelQuantity(queue)});
-        }
-        return result;
+        const auto levels = [depth](const auto& book) {
+            std::vector<matching_engine::PriceLevel> result;
+            const auto count = std::min(depth, book.size());
+            result.reserve(count);
+            auto it = book.begin();
+            for (std::size_t i = 0; i < count; ++i, ++it) {
+                result.push_back({it->first, it->second.PriceQuantity});
+            }
+            return result;
+        };
+        return {levels(bids_), levels(asks_)};
     }
 
     [[nodiscard]] std::optional<Price> lastTradePrice() const noexcept
@@ -244,18 +305,18 @@ private:
         };
 
         if (request.type == OrderType::Buy) {
-            for (const auto& [price, queue] : asks_) {
+            for (const auto& [price, level] : asks_) {
                 if (price > request.price || result.remainingQuantity == 0) {
                     break;
                 }
-                visitQueue(queue);
+                visitQueue(level.queue);
             }
         } else {
-            for (const auto& [price, queue] : bids_) {
+            for (const auto& [price, level] : bids_) {
                 if (price < request.price || result.remainingQuantity == 0) {
                     break;
                 }
-                visitQueue(queue);
+                visitQueue(level.queue);
             }
         }
         return result;
@@ -289,25 +350,16 @@ private:
         if (type == OrderType::Buy) {
             const auto iterator = bids_.find(price);
             if (iterator != bids_.end()) {
-                current = levelQuantity(iterator->second);
+                current = iterator->second.PriceQuantity;
             }
         } else {
             const auto iterator = asks_.find(price);
             if (iterator != asks_.end()) {
-                current = levelQuantity(iterator->second);
+                current = iterator->second.PriceQuantity;
             }
         }
 
         return current <= std::numeric_limits<Quantity>::max() - quantity;
-    }
-
-    [[nodiscard]] Quantity levelQuantity(const std::deque<OrderId>& queue) const
-    {
-        Quantity total = 0;
-        for (const OrderId orderId : queue) {
-            total += orders_.at(orderId).remainingQuantity;
-        }
-        return total;
     }
 
     void matchBuy(OrderRecord& incoming, std::vector<Trade>& trades)
@@ -318,10 +370,10 @@ private:
                 break;
             }
 
-            auto& queue = level->second;
+            auto& queue = level->second.queue;
             while (incoming.remainingQuantity > 0 && !queue.empty()) {
                 OrderRecord& resting = orders_.at(queue.front());
-                executeTrade(incoming, resting, trades);
+                executeTrade(incoming, resting, level->second, trades);
                 if (resting.remainingQuantity == 0) {
                     queue.pop_front();
                 }
@@ -341,10 +393,10 @@ private:
                 break;
             }
 
-            auto& queue = level->second;
+            auto& queue = level->second.queue;
             while (incoming.remainingQuantity > 0 && !queue.empty()) {
                 OrderRecord& resting = orders_.at(queue.front());
-                executeTrade(incoming, resting, trades);
+                executeTrade(incoming, resting, level->second, trades);
                 if (resting.remainingQuantity == 0) {
                     queue.pop_front();
                 }
@@ -356,7 +408,11 @@ private:
         }
     }
 
-    void executeTrade(OrderRecord& incoming, OrderRecord& resting, std::vector<Trade>& trades)
+    void executeTrade(
+        OrderRecord& incoming,
+        OrderRecord& resting,
+        PriceLevel& restingLevel,
+        std::vector<Trade>& trades)
     {
         const Quantity tradedQuantity = std::min(
             incoming.remainingQuantity,
@@ -369,6 +425,8 @@ private:
             .sellOrderId = incoming.type == OrderType::Sell ? incoming.orderId : resting.orderId,
             .price = resting.price,
             .quantity = tradedQuantity,
+            .executedAt = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::system_clock::now().time_since_epoch()).count(),
         });
 
         if (tradeId == std::numeric_limits<TradeId>::max()) {
@@ -381,6 +439,7 @@ private:
         incoming.remainingQuantity -= tradedQuantity;
         resting.filledQuantity += tradedQuantity;
         resting.remainingQuantity -= tradedQuantity;
+        restingLevel.PriceQuantity -= tradedQuantity;
         resting.status = resting.remainingQuantity == 0 ? OrderStatus::Filled
                                                         : OrderStatus::PartiallyFilled;
         lastTradePrice_ = resting.price;
@@ -388,11 +447,9 @@ private:
 
     void addToBook(const OrderRecord& order)
     {
-        if (order.type == OrderType::Buy) {
-            bids_[order.price].push_back(order.orderId);
-        } else {
-            asks_[order.price].push_back(order.orderId);
-        }
+        auto& level = order.type == OrderType::Buy ? bids_[order.price] : asks_[order.price];
+        level.queue.push_back(order.orderId);
+        level.PriceQuantity += order.remainingQuantity;
     }
 
     void removeFromBook(const OrderRecord& order)
@@ -403,10 +460,11 @@ private:
                 return;
             }
 
-            auto& queue = level->second;
+            auto& queue = level->second.queue;
             const auto position = std::find(queue.begin(), queue.end(), order.orderId);
             if (position != queue.end()) {
                 queue.erase(position);
+                level->second.PriceQuantity -= order.remainingQuantity;
             }
             if (queue.empty()) {
                 book.erase(level);
@@ -447,6 +505,11 @@ SubmissionResult Engine::submit(const OrderRequest& request)
     return impl_->submit(request);
 }
 
+AmendmentResult Engine::amend(const AmendmentRequest& request)
+{
+    return impl_->amend(request);
+}
+
 CancellationResult Engine::cancel(OrderId orderId, UserId requestingUserId)
 {
     return impl_->cancel(orderId, requestingUserId);
@@ -459,7 +522,12 @@ std::optional<OrderSnapshot> Engine::order(OrderId orderId) const
 
 OrderBookSnapshot Engine::orderBook() const
 {
-    return impl_->orderBook();
+    return orderBook(std::numeric_limits<std::size_t>::max());
+}
+
+OrderBookSnapshot Engine::orderBook(std::size_t depth) const
+{
+    return impl_->orderBook(depth);
 }
 
 std::optional<Price> Engine::lastTradePrice() const noexcept
